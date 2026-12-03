@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Text;
 using Org.BouncyCastle.Security;
 using Org.BouncyCastle.Crypto.Digests;
+using Org.BouncyCastle.Math;
 using Org.BouncyCastle.Math.EC;
-using System.Security.Cryptography;
+using Org.BouncyCastle.Asn1.Sec;
+using Org.BouncyCastle.Asn1.X9;
 
 namespace SLBitcoin
 {
@@ -20,213 +22,572 @@ namespace SLBitcoin
 
     public class BitcoinAddressGenerator
     {
-        private Int64 nonce;
-        private string uSalt;
-        private byte[] privKey;
-        private byte[] pubaddr;
-        private byte addressType = 0;
-        private int[] maxInt = new int[] { 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 186, 174, 220, 230, 175, 72, 160, 59, 191, 210, 94, 140, 208, 54, 65, 64 };
-        private byte[] max = new byte[] { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x40 };
-        private byte min = 0x01;
-        SecureRandom secRnd;
-        List<KeyPair> keyPair;
+        private const int PrivateKeyLength = 32;
+
+        private const byte AddressType = 0x00;
+
+        private const byte PrivateKeyType = 0x80;
+
+        private const string Base58Alphabet =
+            "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+        private static readonly X9ECParameters CurveParameters =
+            SecNamedCurves.GetByName("secp256k1");
+
+        private static readonly BigInteger CurveOrder =
+            CurveParameters.N;
+
+        private static readonly BigInteger Base58Radix =
+            BigInteger.ValueOf(58);
 
         public BitcoinAddressGenerator()
         {
-            secRnd = new SecureRandom();
-            keyPair = new List<KeyPair>();
-        }
-
-        public List<KeyPair> CreateKeys(int _numKeys)
-        {
-            for (int i = 0; i < _numKeys; i++)
-            {
-                GenerateKey();
-                ComputePublicKey();
-                KeyPair kP = new KeyPair();
-                kP.strPublicAddress = GetAddressBase58();
-                kP.strPrivateKey = PrivateKeyBase58();
-                kP.bytePublicAddress = pubaddr;
-                kP.bytePrivateKey = privKey;
-                BitcoinUtils.B58Decode(kP.strPublicAddress, ref kP.bPublicAddress);
-
-                keyPair.Add(kP);
-            }
-
-            privKey = null;
-            pubaddr = null;
-
-            return keyPair;
-        }
-
-        public List<KeyPair> CreateKeys(int _numKeys, List<byte[]> privKeys)
-        {
-            for (int i = 1; i < _numKeys; i++)
-            {
-                privKey = privKeys[i];
-                ComputePublicKey();
-                KeyPair kP = new KeyPair();
-                kP.strPublicAddress = GetAddressBase58();
-                kP.strPrivateKey = PrivateKeyBase58();
-                kP.bytePublicAddress = pubaddr;
-                kP.bytePrivateKey = privKey;
-                BitcoinUtils.B58Decode(kP.strPublicAddress, ref kP.bPublicAddress);
-
-                keyPair.Add(kP);
-            }
-
-            privKey = null;
-            pubaddr = null;
-
-            return keyPair;
         }
 
         /// <summary>
-        /// Generate a full 256 secure random key
+        /// Generates the requested number of Bitcoin key pairs.
         /// </summary>
-        private void GenerateKey()
+        public List<KeyPair> CreateKeys(int _numKeys)
         {
-            privKey = new byte[32];
-            uSalt = DateTime.UtcNow.ToString();
-            byte[] shaResult = ComputeSha256(uSalt + DateTime.UtcNow.Ticks.ToString());
-            
-            bool ok = false;
-
-            while(!ok)
+            if (_numKeys < 0)
             {
-                try
+                throw new ArgumentOutOfRangeException(
+                    nameof(_numKeys),
+                    "The number of keys cannot be negative.");
+            }
+
+            List<KeyPair> keyPair = new List<KeyPair>(_numKeys);
+
+            SecureRandom secRnd = new SecureRandom();
+
+            try
+            {
+                for (int i = 0; i < _numKeys; i++)
                 {
-                    for (int i = 0; i < 32; i++)
+                    byte[] privKey = GenerateKey(secRnd);
+
+                    try
                     {
-                        privKey[i] = Convert.ToByte((secRnd.Next(1, secRnd.Next(2, int.MaxValue)) + Convert.ToInt32(shaResult[i])) % max[i]);
+                        KeyPair kP = CreateKeyPair(privKey);
+
+                        keyPair.Add(kP);
+                    }
+                    finally
+                    {
+                        Array.Clear(
+                            privKey,
+                            0,
+                            privKey.Length);
+                    }
+                }
+
+                return keyPair;
+            }
+            catch
+            {
+                ClearPrivateKeys(keyPair);
+
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Generates Bitcoin key pairs from supplied private keys.
+        /// </summary>
+        public List<KeyPair> CreateKeys(
+            int _numKeys,
+            List<byte[]> privKeys)
+        {
+            if (_numKeys < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(_numKeys),
+                    "The number of keys cannot be negative.");
+            }
+
+            if (privKeys == null)
+            {
+                throw new ArgumentNullException(
+                    nameof(privKeys));
+            }
+
+            if (_numKeys > privKeys.Count)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(_numKeys),
+                    "The requested number of keys exceeds " +
+                    "the number of supplied private keys.");
+            }
+
+            List<KeyPair> keyPair = new List<KeyPair>(_numKeys);
+
+            try
+            {
+                for (int i = 0; i < _numKeys; i++)
+                {
+                    byte[] suppliedKey = privKeys[i];
+
+                    if (suppliedKey == null)
+                    {
+                        throw new ArgumentException(
+                            $"Private key at index {i} is null.",
+                            nameof(privKeys));
                     }
 
-                    ok = true;
+                    byte[] privKey = (byte[])suppliedKey.Clone();
+
+                    try
+                    {
+                        ValidatePrivateKey(privKey);
+
+                        KeyPair kP = CreateKeyPair(privKey);
+
+                        keyPair.Add(kP);
+                    }
+                    finally
+                    {
+                        Array.Clear(
+                            privKey,
+                            0,
+                            privKey.Length);
+                    }
                 }
-                catch(Exception ex)
+
+                return keyPair;
+            }
+            catch
+            {
+                ClearPrivateKeys(keyPair);
+
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Constructs a Bitcoin key pair from a valid private key.
+        /// </summary>
+        private KeyPair CreateKeyPair(byte[] privKey)
+        {
+            byte[] pubaddr = ComputePublicKey(privKey);
+
+            string publicAddress = GetAddressBase58(pubaddr);
+
+            byte[] decodedPublicAddress = null;
+
+            BitcoinUtils.B58Decode(
+                publicAddress,
+                ref decodedPublicAddress);
+
+            if (decodedPublicAddress == null)
+            {
+                throw new InvalidOperationException(
+                    "The generated Bitcoin address could not be decoded.");
+            }
+
+            string privateKeyWif = PrivateKeyBase58(privKey);
+
+            KeyPair kP = new KeyPair();
+
+            kP.strPublicAddress = publicAddress;
+
+            kP.strPrivateKey = privateKeyWif;
+
+            kP.bytePublicAddress = pubaddr;
+
+            kP.bytePrivateKey = (byte[])privKey.Clone();
+
+            kP.bPublicAddress = decodedPublicAddress;
+
+            return kP;
+        }
+
+        /// <summary>
+        /// Generates a uniformly distributed private key within
+        /// the valid secp256k1 scalar range.
+        /// </summary>
+        private byte[] GenerateKey(SecureRandom secRnd)
+        {
+            byte[] privKey = new byte[PrivateKeyLength];
+
+            try
+            {
+                while (true)
                 {
-                    //overflow...repeat until its ok...
+                    secRnd.NextBytes(privKey);
+
+                    BigInteger privateScalar =
+                        new BigInteger(1, privKey);
+
+                    if (
+                        privateScalar.SignValue > 0 &&
+                        privateScalar.CompareTo(CurveOrder) < 0
+                    )
+                    {
+                        return privKey;
+                    }
                 }
+            }
+            catch
+            {
+                Array.Clear(
+                    privKey,
+                    0,
+                    privKey.Length);
+
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Validates the length and numerical range of a private key.
+        /// </summary>
+        private void ValidatePrivateKey(byte[] privKey)
+        {
+            if (privKey == null)
+            {
+                throw new ArgumentNullException(
+                    nameof(privKey));
+            }
+
+            if (privKey.Length != PrivateKeyLength)
+            {
+                throw new ArgumentException(
+                    "A Bitcoin private key must contain exactly 32 bytes.",
+                    nameof(privKey));
+            }
+
+            BigInteger privateScalar =
+                new BigInteger(1, privKey);
+
+            if (
+                privateScalar.SignValue <= 0 ||
+                privateScalar.CompareTo(CurveOrder) >= 0
+            )
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(privKey),
+                    "The private key is outside the valid " +
+                    "secp256k1 scalar range.");
             }
         }
 
         #region Sha256
 
-        private byte[] ComputeSha256(string ofwhat)
-        {
-            UTF8Encoding utf8 = new UTF8Encoding(false);
-            return ComputeSha256(utf8.GetBytes(ofwhat));
-        }
-
         private byte[] ComputeSha256(byte[] ofwhat)
         {
+            if (ofwhat == null)
+            {
+                throw new ArgumentNullException(
+                    nameof(ofwhat));
+            }
+
             Sha256Digest sha256 = new Sha256Digest();
-            sha256.BlockUpdate(ofwhat, 0, ofwhat.Length);
-            byte[] rv = new byte[32];
+
+            sha256.BlockUpdate(
+                ofwhat,
+                0,
+                ofwhat.Length);
+
+            byte[] rv = new byte[sha256.GetDigestSize()];
+
             sha256.DoFinal(rv, 0);
+
             return rv;
         }
 
         #endregion
 
-
-        private void ComputePublicKey()
+        /// <summary>
+        /// Computes the uncompressed secp256k1 public key
+        /// corresponding to the supplied private key.
+        /// </summary>
+        private byte[] ComputePublicKey(byte[] privKey)
         {
-            var ps = Org.BouncyCastle.Asn1.Sec.SecNamedCurves.GetByName("secp256k1");
-            Org.BouncyCastle.Math.EC.ECPoint point = ps.G;
+            ValidatePrivateKey(privKey);
 
-            Org.BouncyCastle.Math.BigInteger Db = new Org.BouncyCastle.Math.BigInteger(1, privKey);
-            Org.BouncyCastle.Math.EC.ECPoint dd = point.Multiply(Db);
+            BigInteger privateScalar =
+                new BigInteger(1, privKey);
 
-            pubaddr = new byte[65];
-            byte[] Y = dd.Y.ToBigInteger().ToByteArray();
-            Array.Copy(Y, 0, pubaddr, 64 - Y.Length + 1, Y.Length);
-            byte[] X = dd.X.ToBigInteger().ToByteArray();
-            Array.Copy(X, 0, pubaddr, 32 - X.Length + 1, X.Length);
-            pubaddr[0] = 4;
+            ECPoint publicPoint = CurveParameters.G
+                .Multiply(privateScalar)
+                .Normalize();
+
+            if (publicPoint.IsInfinity)
+            {
+                throw new InvalidOperationException(
+                    "Public key calculation produced a point at infinity.");
+            }
+
+            // Preserve the original uncompressed public key format.
+            byte[] pubaddr = publicPoint.GetEncoded(false);
+
+            return pubaddr;
         }
 
+        /// <summary>
+        /// Encodes a supplied private key using the mainnet,
+        /// uncompressed Wallet Import Format.
+        /// </summary>
         public string OutputToValidPrivateKey(byte[] array)
         {
-            byte[] rv = new byte[33];
-            Array.Copy(privKey, 0, rv, 1, 32);
-            rv[0] = 0x80;
-            return ByteArrayToBase58Check(rv);
+            if (array == null)
+            {
+                throw new ArgumentNullException(
+                    nameof(array));
+            }
+
+            byte[] privKey = (byte[])array.Clone();
+
+            try
+            {
+                ValidatePrivateKey(privKey);
+
+                return PrivateKeyBase58(privKey);
+            }
+            finally
+            {
+                Array.Clear(
+                    privKey,
+                    0,
+                    privKey.Length);
+            }
         }
 
-        private string PrivateKeyBase58()
+        /// <summary>
+        /// Encodes a private key using the mainnet,
+        /// uncompressed Wallet Import Format.
+        /// </summary>
+        private string PrivateKeyBase58(byte[] privKey)
         {
-            byte[] rv = new byte[33];
-            Array.Copy(privKey, 0, rv, 1, 32);
-            rv[0] = 0x80;
-            return ByteArrayToBase58Check(rv);
+            byte[] rv = new byte[PrivateKeyLength + 1];
+
+            try
+            {
+                rv[0] = PrivateKeyType;
+
+                Array.Copy(
+                    privKey,
+                    0,
+                    rv,
+                    1,
+                    PrivateKeyLength);
+
+                return ByteArrayToBase58Check(rv);
+            }
+            finally
+            {
+                Array.Clear(
+                    rv,
+                    0,
+                    rv.Length);
+            }
         }
 
+        /// <summary>
+        /// Appends a four-byte double SHA-256 checksum
+        /// and encodes the resulting payload using Base58.
+        /// </summary>
         private string ByteArrayToBase58Check(byte[] ba)
         {
+            if (ba == null)
+            {
+                throw new ArgumentNullException(
+                    nameof(ba));
+            }
 
             byte[] bb = new byte[ba.Length + 4];
-            Array.Copy(ba, bb, ba.Length);
-            Sha256Digest bcsha256a = new Sha256Digest();
-            bcsha256a.BlockUpdate(ba, 0, ba.Length);
-            byte[] thehash = new byte[32];
-            bcsha256a.DoFinal(thehash, 0);
-            bcsha256a.BlockUpdate(thehash, 0, 32);
-            bcsha256a.DoFinal(thehash, 0);
 
-            for (int i = 0; i < 4; i++)
-                bb[ba.Length + i] = thehash[i];
+            byte[] firstHash = null;
 
-            return FromByteArray(bb);
+            byte[] secondHash = null;
+
+            try
+            {
+                Array.Copy(
+                    ba,
+                    0,
+                    bb,
+                    0,
+                    ba.Length);
+
+                firstHash = ComputeSha256(ba);
+
+                secondHash = ComputeSha256(firstHash);
+
+                Array.Copy(
+                    secondHash,
+                    0,
+                    bb,
+                    ba.Length,
+                    4);
+
+                return FromByteArray(bb);
+            }
+            finally
+            {
+                Array.Clear(
+                    bb,
+                    0,
+                    bb.Length);
+
+                if (firstHash != null)
+                {
+                    Array.Clear(
+                        firstHash,
+                        0,
+                        firstHash.Length);
+                }
+
+                if (secondHash != null)
+                {
+                    Array.Clear(
+                        secondHash,
+                        0,
+                        secondHash.Length);
+                }
+            }
         }
 
+        /// <summary>
+        /// Encodes a byte array using the Bitcoin Base58 alphabet.
+        /// Leading zero bytes are preserved as leading '1' characters.
+        /// </summary>
         public string FromByteArray(byte[] ba)
         {
-            Org.BouncyCastle.Math.BigInteger addrremain = new Org.BouncyCastle.Math.BigInteger(1, ba);
-
-            Org.BouncyCastle.Math.BigInteger big0 = new Org.BouncyCastle.Math.BigInteger("0");
-            Org.BouncyCastle.Math.BigInteger big58 = new Org.BouncyCastle.Math.BigInteger("58");
-
-            string b58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
-            string rv = "";
-
-            while (addrremain.CompareTo(big0) > 0)
+            if (ba == null)
             {
-                int d = Convert.ToInt32(addrremain.Mod(big58).ToString());
-                addrremain = addrremain.Divide(big58);
-                rv = b58.Substring(d, 1) + rv;
+                throw new ArgumentNullException(
+                    nameof(ba));
+            }
+
+            if (ba.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            BigInteger addrremain = new BigInteger(1, ba);
+
+            StringBuilder encoded = new StringBuilder();
+
+            while (addrremain.SignValue > 0)
+            {
+                BigInteger[] result =
+                    addrremain.DivideAndRemainder(Base58Radix);
+
+                addrremain = result[0];
+
+                int remainder = result[1].IntValue;
+
+                encoded.Append(Base58Alphabet[remainder]);
             }
 
             foreach (byte b in ba)
             {
                 if (b != 0)
+                {
                     break;
+                }
 
-                rv = "1" + rv;
+                encoded.Append('1');
             }
 
-            return rv;
+            // Division produces the Base58 digits in reverse order.
+            char[] characters = new char[encoded.Length];
+
+            try
+            {
+                for (int i = 0; i < encoded.Length; i++)
+                {
+                    characters[i] =
+                        encoded[encoded.Length - i - 1];
+                }
+
+                return new string(characters);
+            }
+            finally
+            {
+                Array.Clear(
+                    characters,
+                    0,
+                    characters.Length);
+
+                for (int i = 0; i < encoded.Length; i++)
+                {
+                    encoded[i] = '\0';
+                }
+
+                encoded.Clear();
+            }
         }
 
-       
-
-        private string GetAddressBase58()
+        /// <summary>
+        /// Generates a legacy mainnet P2PKH Bitcoin address
+        /// from the supplied public key.
+        /// </summary>
+        private string GetAddressBase58(byte[] pubaddr)
         {
-            byte[] _hash160 = ComputeHash160();
+            byte[] hash160 = ComputeHash160(pubaddr);
 
-            byte[] hex2 = new byte[21];
-            Array.Copy(_hash160, 0, hex2, 1, 20);
-            hex2[0] = addressType;
-            string _address = ByteArrayToBase58Check(hex2);
-            return _address;
+            byte[] hex2 = new byte[hash160.Length + 1];
+
+            hex2[0] = AddressType;
+
+            Array.Copy(
+                hash160,
+                0,
+                hex2,
+                1,
+                hash160.Length);
+
+            string address = ByteArrayToBase58Check(hex2);
+
+            return address;
         }
 
-        private byte[] ComputeHash160()
+        /// <summary>
+        /// Computes RIPEMD-160 of the SHA-256 hash
+        /// of the supplied public key.
+        /// </summary>
+        private byte[] ComputeHash160(byte[] pubaddr)
         {
             byte[] shaofpubkey = ComputeSha256(pubaddr);
-            RIPEMD160 rip = System.Security.Cryptography.RIPEMD160.Create();
-            return rip.ComputeHash(shaofpubkey);
+
+            RipeMD160Digest rip = new RipeMD160Digest();
+
+            rip.BlockUpdate(
+                shaofpubkey,
+                0,
+                shaofpubkey.Length);
+
+            byte[] result = new byte[rip.GetDigestSize()];
+
+            rip.DoFinal(result, 0);
+
+            return result;
+        }
+
+        /// <summary>
+        /// Clears private key material from a partially completed
+        /// collection when key generation fails.
+        /// </summary>
+        private void ClearPrivateKeys(List<KeyPair> keyPair)
+        {
+            foreach (KeyPair kP in keyPair)
+            {
+                if (kP.bytePrivateKey != null)
+                {
+                    Array.Clear(
+                        kP.bytePrivateKey,
+                        0,
+                        kP.bytePrivateKey.Length);
+
+                    kP.bytePrivateKey = null;
+                }
+
+                kP.strPrivateKey = null;
+            }
+
+            keyPair.Clear();
         }
     }
 }
